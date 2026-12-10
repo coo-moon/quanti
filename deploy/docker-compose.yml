@@ -1,0 +1,37 @@
+# quanti 单服务容器编排
+#
+#   cd deploy && docker compose up -d --build      # 起
+#   docker compose logs -f quanti                  # 看日志
+#   docker compose down                            # 停
+#
+# 起来后宿主机访问 http://localhost:8000 (换端口改 ports 左边)。
+
+name: quanti
+
+services:
+  quanti:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: quanti:local
+    container_name: quanti
+    ports:
+      # 宿主机:容器。只想本机看就留 127.0.0.1 前缀:
+      #   "127.0.0.1:8000:8000"
+      - "8000:8000"
+    volumes:
+      # 行情库(market.db)/ 账户库(paper.db|live.db)都在这里。
+      # 目录是空的也能起:首次启动会自建表并后台拉股票列表。
+      - ../data:/app/data
+      - ../logs:/app/logs
+      # 改策略不想重建镜像时用这两个(只读挂载,避免容器写回工作区)
+      - ../strategies:/app/strategies:ro
+      - ../screeners:/app/screeners:ro
+    environment:
+      - QUANTI_ACCOUNT=paper
+      - QUANTI_SQLITE_CACHE_MB=64
+      - TZ=Asia/Shanghai
+      # 用 Tushare 拉历史时(数据源也可以是 DB 里的 app_config):
+      # - QUANTI_DATA_SOURCE=tushare
+      # - TUSHARE_TOKEN=${TUSHARE_TOKEN}
+    restart: unless-stopped
