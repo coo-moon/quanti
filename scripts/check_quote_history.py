@@ -8,9 +8,11 @@ Why this exists: `quanti doctor` 的 data_freshness 只看**最新一根 bar** �
 
   * 单只: 按 `stocks.list_date`(退市股取 delist_date)→ 最近交易日之间的
     交易日历,逐日列出缺失日、统计覆盖率、检出内部空洞(中间缺一段)、
-    坏 OHLC / 非正价 / 重复日 / 复权因子缺失。
-  * 全市场: 一次 SQL 聚合出每只股票在窗口内的 bar 数与首末日期,按覆盖率
-    排序输出最差的一批,用于快速定位「哪些代码还没同步好」。
+    坏 OHLC / 非正价 / 非交易日 bar / 复权因子缺失。
+  * 全市场: 一次 SQL 聚合出每只股票在窗口内的 bar 数与首末日期,覆盖率的分母
+    按各股自己的存续区间(上市日/退市日与窗口取交集)算,按覆盖率排序输出最差
+    的一批;「全库从未同步」与「窗口内无 bar」分开统计,用于快速定位「哪些代码
+    还没同步好」。
 
 数据存放位置: 行情/名册/日历都在 **market.db**(表 `daily_quotes` / `stocks` /
 `trade_calendar`),账户与持仓在 **paper.db**(live 则是 live.db)。market.db
@@ -25,6 +27,7 @@ Why this exists: `quanti doctor` 的 data_freshness 只看**最新一根 bar** �
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import sqlite3
 import sys
@@ -102,6 +105,14 @@ def _internal_gaps(dates: set[str], calendar: set[str]) -> list[tuple[str, str]]
     return gaps
 
 
+def _bad_ohlc(row: sqlite3.Row) -> bool:
+    """True for impossible bars —— 含价格字段为 NULL 的脏行(None 比较会抛错)。"""
+    high, low, close = row["high"], row["low"], row["close"]
+    if high is None or low is None or close is None:
+        return True
+    return high < low or close > high or close < low
+
+
 # -------------------------------------------------------------- single code
 def check_code(con: sqlite3.Connection, code: str, start: str | None,
                end: str | None, max_list: int = 20) -> dict:
@@ -118,10 +129,9 @@ def check_code(con: sqlite3.Connection, code: str, start: str | None,
     missing = sorted(expected - have)
     extra = sorted(have - expected)  # 非交易日却有 bar(多为脏数据)
 
-    bad_ohlc = sum(1 for r in rows
-                   if r["high"] < r["low"]
-                   or r["close"] > r["high"] or r["close"] < r["low"])
-    nonpos = sum(1 for r in rows if r["open"] <= 0 or r["close"] <= 0)
+    bad_ohlc = sum(1 for r in rows if _bad_ohlc(r))
+    nonpos = sum(1 for r in rows
+                 if any(r[k] is not None and r[k] <= 0 for k in ("open", "close")))
     no_factor = sum(1 for r in rows if not r["adj_factor"])
     sources = sorted({(r["source"] or "") for r in rows})
 
@@ -169,44 +179,80 @@ def check_code(con: sqlite3.Connection, code: str, start: str | None,
 # ------------------------------------------------------------------ all codes
 def check_all(con: sqlite3.Connection, start: str, end: str,
               top: int) -> dict:
-    """Aggregate coverage per code in [start, end] against the calendar."""
+    """Aggregate coverage per code in [start, end] against the calendar.
+
+    分子只数**落在交易日历上的 bar**(非交易日的脏 bar 不虚增覆盖),分母按该股
+    在窗口内的真实存续区间([max(start, 上市日), min(end, 退市日)])取交易日数
+    —— 新股/退市股不会因为「历史短」被排进最差榜。从未同步(全库 0 根 bar)与
+    「窗口内无 bar」分开统计,两者口径不同,不能相减混用。
+    """
     cal = _calendar(con, date.fromisoformat(start), date.fromisoformat(end))
     expected_n = len(cal)
     if not expected_n:
         return {"ok": False, "detail": "该区间内交易日历为空,无法核查", "rows": []}
 
     rows = con.execute(
-        "SELECT code, COUNT(*) n, MIN(date) mn, MAX(date) mx "
-        "FROM daily_quotes WHERE date>=? AND date<=? GROUP BY code",
+        "SELECT d.code, COUNT(*) n, MIN(d.date) mn, MAX(d.date) mx "
+        "FROM daily_quotes d JOIN trade_calendar c ON c.date=d.date "
+        "WHERE d.date>=? AND d.date<=? GROUP BY d.code",
         (start, end),
     ).fetchall()
     stats = {r["code"]: (r["n"], r["mn"], r["mx"]) for r in rows}
 
-    total_stocks = con.execute("SELECT COUNT(*) FROM stocks").fetchone()[0]
-    out = []
-    for code, (n, mn, mx) in stats.items():
-        cov = min(n / expected_n, 1.0)
-        out.append({"code": code, "bars": n, "first_bar": mn, "last_bar": mx,
-                    "coverage": round(cov, 4)})
-    out.sort(key=lambda d: d["coverage"])
+    roster = con.execute(
+        "SELECT code, name, list_date, delist_date FROM stocks").fetchall()
+    meta = {r["code"]: r for r in roster}
 
+    def _expected_days(code: str) -> int:
+        m = meta.get(code)
+        lo = max(start, (m["list_date"] if m else None) or start)
+        hi = min(end, (m["delist_date"] if m else None) or end)
+        if lo > hi:
+            return 0
+        return bisect.bisect_right(cal, hi) - bisect.bisect_left(cal, lo)
+
+    out, outside_window, orphans = [], 0, []
+    for code, (n, mn, mx) in stats.items():
+        if code not in meta:
+            # 库里有 bar 但名册里没有该代码:要么名册没同步到新股,要么代码格式
+            # 不一致。缺上市日就没法算分母,不参与覆盖率排名,单独报出来。
+            orphans.append({"code": code, "bars": n,
+                            "first_bar": mn, "last_bar": mx})
+            continue
+        exp = _expected_days(code)
+        if not exp:  # 窗口内尚未上市 / 已退市,不参与覆盖率排名
+            outside_window += 1
+            continue
+        out.append({"code": code, "name": meta[code]["name"],
+                    "list_date": meta[code]["list_date"],
+                    "bars": n, "expected_trading_days": exp,
+                    "first_bar": mn, "last_bar": mx,
+                    "coverage": round(min(n / exp, 1.0), 4)})
+    out.sort(key=lambda d: d["coverage"])
+    orphans.sort(key=lambda d: d["bars"])
+
+    total_stocks = len(roster)
+    with_bars = sum(1 for code in stats if code in meta)
     never = con.execute(
         "SELECT s.code, s.name FROM stocks s WHERE NOT EXISTS "
-        "(SELECT 1 FROM daily_quotes d WHERE d.code=s.code) LIMIT ?",
-        (top,),
+        "(SELECT 1 FROM daily_quotes d WHERE d.code=s.code)"
     ).fetchall()
 
     return {
         "ok": True,
         "window": [start, end],
         "expected_trading_days": expected_n,
-        "codes_with_bars": len(out),
         "stocks_total": total_stocks,
-        "codes_without_any_bar": total_stocks - len(out),
+        "codes_with_bars": with_bars,
+        "codes_without_any_bar": len(never),
+        "codes_no_bar_in_window": total_stocks - with_bars,
+        "codes_outside_window": outside_window,
+        "bar_codes_not_in_roster": len(orphans),
+        "bar_codes_not_in_roster_sample": orphans[:top],
         "worst": out[:top],
         "worst_count": len(out),
         "never_synced_sample": [{"code": r["code"], "name": r["name"]}
-                                for r in never],
+                                for r in never[:top]],
     }
 
 
@@ -252,13 +298,19 @@ def _fmt_all_report(rep: dict) -> str:
         return f"❌ {rep.get('detail')}"
     out = [f"全市场行情覆盖核查  {rep['window'][0]} ~ {rep['window'][1]}"
            f"  (应有 {rep['expected_trading_days']} 个交易日)",
-           f"  名册 {rep['stocks_total']} 只 / 有 bar {rep['codes_with_bars']} 只"
-           f" / 完全没同步 {rep['codes_without_any_bar']} 只"]
-    out.append("  覆盖最差的代码:")
-    out.append(f"    {'代码':<8}{'bar数':>7}  {'覆盖':>8}  首末日期")
+           f"  名册 {rep['stocks_total']} 只 / 窗口内有 bar {rep['codes_with_bars']} 只"
+           f" / 窗口内无 bar {rep['codes_no_bar_in_window']} 只"
+           f"(其中全库从未同步 {rep['codes_without_any_bar']} 只)"]
+    out.append("  覆盖最差的代码(分母按各股上市/退市日算):")
+    out.append(f"    {'代码':<8}{'bar数':>7}{'应有':>7}  {'覆盖':>8}  首末日期")
     for r in rep["worst"]:
-        out.append(f"    {r['code']:<8}{r['bars']:>7}  {r['coverage']:>7.1%}  "
-                   f"{r['first_bar']} ~ {r['last_bar']}")
+        out.append(f"    {r['code']:<8}{r['bars']:>7}{r['expected_trading_days']:>7}"
+                   f"  {r['coverage']:>7.1%}  {r['first_bar']} ~ {r['last_bar']}")
+    if rep["bar_codes_not_in_roster"]:
+        out.append(f"  ⚠️ 库里有 bar 但名册查不到 {rep['bar_codes_not_in_roster']} 个代码"
+                   "(名册漏同步新股 / 代码格式不一致,未计入上面的排名): "
+                   + ", ".join(f"{x['code']}({x['bars']} 根)"
+                               for x in rep["bar_codes_not_in_roster_sample"]))
     if rep["never_synced_sample"]:
         out.append("  完全没有任何 bar 的代码(前若干): "
                    + ", ".join(f"{x['code']}({x['name']})"

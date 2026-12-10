@@ -140,3 +140,73 @@ def test_check_all_ranks_by_coverage(con):
     assert rep["worst"][0]["code"] == "000001"
     assert rep["never_synced_sample"][0]["code"] == "000002"
 
+
+def test_check_all_never_synced_is_not_window_gap(con):
+    """有 bar 但在窗口之外 ≠ 从未同步;两个计数必须分开。"""
+    con.execute("INSERT INTO stocks VALUES ('600138','A','SH','2019-01-02',NULL)")
+    con.execute("INSERT INTO stocks VALUES ('000001','B','SZ','2020-01-02',NULL)")
+    _cal(con, "2019-01-02", "2020-01-02", "2020-01-03")
+    _bar(con, "600138", "2019-01-02")  # 只有窗口前的 bar
+    _bar(con, "000001", "2020-01-02")
+
+    rep = chq.check_all(con, "2020-01-02", "2020-01-03", top=10)
+    assert rep["stocks_total"] == 2
+    assert rep["codes_with_bars"] == 1
+    assert rep["codes_without_any_bar"] == 0
+    assert rep["codes_no_bar_in_window"] == 1
+    assert rep["never_synced_sample"] == []
+
+
+def test_check_all_denominator_follows_list_date(con):
+    """新股的覆盖率分母是「上市之后」的交易日,不该因历史短被判缺失。"""
+    con.execute("INSERT INTO stocks VALUES ('301661','NEW','SZ','2020-01-03',NULL)")
+    con.execute("INSERT INTO stocks VALUES ('600138','OLD','SH','2020-01-02',NULL)")
+    _cal(con, "2020-01-02", "2020-01-03", "2020-01-06")
+    _bar(con, "301661", "2020-01-03")
+    _bar(con, "301661", "2020-01-06")
+    _bar(con, "600138", "2020-01-02")
+
+    rep = chq.check_all(con, "2020-01-02", "2020-01-06", top=10)
+    new = next(r for r in rep["worst"] if r["code"] == "301661")
+    assert new["expected_trading_days"] == 2
+    assert new["coverage"] == 1.0
+    # 最差榜被真正缺数据的 600138 占据,而不是刚上市的新股
+    assert rep["worst"][0]["code"] == "600138"
+
+
+def test_check_all_ignores_non_trading_day_bars(con):
+    con.execute("INSERT INTO stocks VALUES ('600138','A','SH','2020-01-02',NULL)")
+    _cal(con, "2020-01-02", "2020-01-03")
+    _bar(con, "600138", "2020-01-02")
+    _bar(con, "600138", "2020-01-04")  # 周末脏 bar,不该把覆盖刷成 100%
+
+    rep = chq.check_all(con, "2020-01-02", "2020-01-03", top=10)
+    assert rep["worst"][0]["bars"] == 1
+    assert rep["worst"][0]["coverage"] == pytest.approx(0.5)
+
+
+def test_check_all_reports_bar_codes_missing_from_roster(con):
+    """名册里没有的代码没法算分母,应单独报出而不是混进最差榜。"""
+    con.execute("INSERT INTO stocks VALUES ('600138','A','SH','2020-01-02',NULL)")
+    _cal(con, "2020-01-02", "2020-01-03")
+    _bar(con, "600138", "2020-01-02")
+    _bar(con, "600138", "2020-01-03")
+    _bar(con, "301661", "2020-01-03")  # 名册里没有这只
+
+    rep = chq.check_all(con, "2020-01-02", "2020-01-03", top=10)
+    assert [r["code"] for r in rep["worst"]] == ["600138"]
+    assert rep["worst"][0]["coverage"] == 1.0
+    assert rep["bar_codes_not_in_roster"] == 1
+    assert rep["bar_codes_not_in_roster_sample"][0]["code"] == "301661"
+
+
+def test_null_price_row_is_flagged_not_crashing(con):
+    con.execute("INSERT INTO stocks VALUES ('600138','A','SH','2020-01-02',NULL)")
+    _cal(con, "2020-01-02")
+    con.execute("INSERT INTO daily_quotes(code,date,open,high,low,close,volume,"
+                "amount,adj_factor,source) VALUES ('600138','2020-01-02',"
+                "10.0,NULL,NULL,10.0,0,0,1.0,'akshare')")
+
+    rep = chq.check_code(con, "600138", None, None)
+    assert rep["bad_ohlc"] == 1
+
