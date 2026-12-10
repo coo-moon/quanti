@@ -1,0 +1,17 @@
+# 构建上下文瘦身:仓库根有 ~1GB 行情库和 .venv,不排掉会把镜像和构建时间一起撑爆
+.git
+.venv
+venv
+**/__pycache__
+**/*.pyc
+**/.DS_Store
+data
+logs
+web/node_modules
+web/dist
+tests
+docs
+*.db
+*.db-wal
+*.db-shm
+.hermes

@@ -57,6 +57,42 @@ launchctl load ~/Library/LaunchAgents/com.quanti.api.plist
 > Linux 服务器用 systemd 等价物即可(单元文件核心只有 ExecStart=
 > `python -m quanti.cli serve` + Restart=always,路径写法照搬 plist)。
 
+## 1.1 容器化运行(Docker / OrbStack)
+
+`deploy/Dockerfile`(node 构建前端 → python 运行时两段式)+
+`deploy/docker-compose.yml`。数据目录挂宿主机 `./data`,行情库/账户库留在容器外,
+重建镜像不丢账。
+
+```bash
+cd deploy
+docker compose up -d --build     # 首次构建几分钟(pip 装 akshare/pandas)
+docker compose logs -f quanti    # 看日志
+docker compose down              # 停
+```
+
+起来后访问 **http://localhost:8000**。容器内绑 `0.0.0.0`,`ports: "8000:8000"`
+把它映射到宿主机;只想本机访问就改成 `"127.0.0.1:8000:8000"`(默认不带前缀等于
+对局域网开放)。
+
+OrbStack 用户不必发布端口:容器自带域名,**http://<容器名>.orb.local** 直接能开
+(等同于 `docker ps` 里的容器 IP,见 Settings → Network 的「Allow access to
+container domains & IPs」)。
+
+容器里的坑(文件里都已处理,改之前先看这条):
+
+- **必须 editable 安装**:`api/app.py` 用 `Path(__file__).parents[2] / "web/dist"`
+  定位前端产物,`pip install .` 装进 site-packages 会让它去 site-packages 找前端 →
+  页面 404(API 却全正常)。Dockerfile 用的是 `pip install -e .`。
+- **`web/dist` 不是仓库自带产物**:镜像里由 node 阶段构建好再拷进运行时层。
+  本地直接 `python -m quanti.cli serve` 想看到页面,得先在 `web/` 跑
+  `npm run build`,否则 `/` 404、`/api/*` 正常 —— 这个组合最容易误判成「服务没起来」。
+- **`.dockerignore` 是刚需**:仓库根有 ~1GB 的 `data/market.db` 和 `.venv`,
+  不排掉构建上下文会被整包送进 daemon。
+- 国内网络 `registry.npmjs.org` 常常连不通,构建时换源:
+  `docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com`。
+- 改 `strategies/` `screeners/` 不用重建镜像(compose 已经只读挂载);
+  改 `quanti/` 后端代码才需要 `docker compose up -d --build`。
+
 ## 2. 每日自动体检(doctor)
 
 后台同步守护每天 17:45(当日行情落地、regime 快照之后)自动跑一次体检,
